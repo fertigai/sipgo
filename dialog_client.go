@@ -28,8 +28,8 @@ func (s *DialogClientSession) setInviteResponse(r *sip.Response) {
 	s.responseMu.Lock()
 	defer s.responseMu.Unlock()
 	// Responses can reach the transaction out of order, and a 100 never creates a dialog (RFC 3261 12.1):
-	// a late 100 Trying must not close the early dialog a 180 opened.
-	if r.StatusCode == sip.StatusTrying && s.InviteResponse != nil {
+	// a late 100 Trying must not close the early dialog a 180 opened. After a 401 the retry's 100 still counts, so CANCEL can go out.
+	if r.StatusCode == sip.StatusTrying && s.InviteResponse != nil && s.InviteResponse.IsProvisional() {
 		return
 	}
 	s.InviteResponse = r

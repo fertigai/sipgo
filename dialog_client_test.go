@@ -400,6 +400,30 @@ func TestDialogClientInviteCancel(t *testing.T) {
 		assert.Nil(t, next())
 	})
 
+	t.Run("AfterChallengedRetryTrying", func(t *testing.T) {
+		client, invites, next := testCancelUAS(t, sip.StatusOK, sip.StatusRequestTerminated)
+		d := invite(t, client)
+		w := <-invites
+		challenge := sip.NewResponseFromRequest(d.InviteRequest, sip.StatusUnauthorized, "Unauthorized", nil)
+		challenge.AppendHeader(sip.NewHeader("WWW-Authenticate", `Digest realm="test", nonce="n", algorithm=MD5`))
+		go w.Receive(challenge)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- d.WaitAnswer(ctx, AnswerOptions{Username: "user", Password: "secret", OnResponse: func(res *sip.Response) error {
+				if res.StatusCode == sip.StatusTrying {
+					cancel()
+				}
+				return nil
+			}})
+		}()
+		retry := <-invites
+		go retry.Receive(sip.NewResponseFromRequest(d.InviteRequest, sip.StatusTrying, "Trying", nil))
+		require.ErrorIs(t, <-done, context.Canceled)
+		assert.Equal(t, sip.CANCEL, next().Method)
+	})
+
 	t.Run("CancelNeverAnswered", func(t *testing.T) {
 		// The INVITE's 487 ends the wait; the unanswered CANCEL must not hold it until Timer F.
 		client, invites, next := testCancelUAS(t, 0, sip.StatusRequestTerminated)
