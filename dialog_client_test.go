@@ -521,6 +521,27 @@ func TestDialogClientEarlyRequest(t *testing.T) {
 		}
 	})
 
+	t.Run("LateTryingAfterRinging", func(t *testing.T) {
+		d, w, reqs := earlyDialog(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		got := make(chan struct{})
+		go d.WaitAnswer(ctx, AnswerOptions{OnResponse: func(*sip.Response) error {
+			got <- struct{}{}
+			return nil
+		}})
+		// The transaction layer hands each response over on its own goroutine, so a 100 sent first can arrive last.
+		for _, res := range []*sip.Response{ringing(d), sip.NewResponseFromRequest(d.InviteRequest, sip.StatusTrying, "Trying", nil)} {
+			go w.Receive(res)
+			<-got
+		}
+		res, err := d.Do(context.TODO(), message())
+		require.NoError(t, err)
+		assert.Equal(t, sip.StatusAccepted, res.StatusCode)
+		tag, _ := (<-reqs).To().Params.Get("tag")
+		assert.Equal(t, "callee", tag)
+	})
+
 	t.Run("ThenCancel", func(t *testing.T) {
 		d, w, reqs := earlyDialog(t)
 		ctx, cancel := context.WithCancel(context.Background())

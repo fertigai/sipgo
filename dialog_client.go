@@ -26,8 +26,17 @@ type DialogClientSession struct {
 
 func (s *DialogClientSession) setInviteResponse(r *sip.Response) {
 	s.responseMu.Lock()
+	defer s.responseMu.Unlock()
+	// Responses can reach the transaction out of order: a late 100 Trying must not close the early dialog a 180 opened.
+	if prev := s.InviteResponse; prev != nil && r.IsProvisional() && hasToTag(prev) && !hasToTag(r) {
+		return
+	}
 	s.InviteResponse = r
-	s.responseMu.Unlock()
+}
+
+func hasToTag(r *sip.Response) bool {
+	to := r.To()
+	return to != nil && to.Params.Has("tag")
 }
 
 func (s *DialogClientSession) loadInviteResponse() *sip.Response {
