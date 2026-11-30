@@ -400,6 +400,30 @@ func TestDialogClientInviteCancel(t *testing.T) {
 		assert.Nil(t, next())
 	})
 
+	t.Run("AfterChallengedRetryTrying", func(t *testing.T) {
+		client, invites, next := testCancelUAS(t, sip.StatusOK, sip.StatusRequestTerminated)
+		d := invite(t, client)
+		w := <-invites
+		challenge := sip.NewResponseFromRequest(d.InviteRequest, sip.StatusUnauthorized, "Unauthorized", nil)
+		challenge.AppendHeader(sip.NewHeader("WWW-Authenticate", `Digest realm="test", nonce="n", algorithm=MD5`))
+		go w.Receive(challenge)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- d.WaitAnswer(ctx, AnswerOptions{Username: "user", Password: "secret", OnResponse: func(res *sip.Response) error {
+				if res.StatusCode == sip.StatusTrying {
+					cancel()
+				}
+				return nil
+			}})
+		}()
+		retry := <-invites
+		go retry.Receive(sip.NewResponseFromRequest(d.InviteRequest, sip.StatusTrying, "Trying", nil))
+		require.ErrorIs(t, <-done, context.Canceled)
+		assert.Equal(t, sip.CANCEL, next().Method)
+	})
+
 	t.Run("CancelNeverAnswered", func(t *testing.T) {
 		// The INVITE's 487 ends the wait; the unanswered CANCEL must not hold it until Timer F.
 		client, invites, next := testCancelUAS(t, 0, sip.StatusRequestTerminated)
@@ -519,6 +543,27 @@ func TestDialogClientEarlyRequest(t *testing.T) {
 			_, err = d.Do(context.TODO(), message())
 			require.ErrorIs(t, err, ErrDialogOutsideDialog)
 		}
+	})
+
+	t.Run("LateTryingAfterRinging", func(t *testing.T) {
+		d, w, reqs := earlyDialog(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		got := make(chan struct{})
+		go d.WaitAnswer(ctx, AnswerOptions{OnResponse: func(*sip.Response) error {
+			got <- struct{}{}
+			return nil
+		}})
+		// The transaction layer hands each response over on its own goroutine, so a 100 sent first can arrive last.
+		for _, res := range []*sip.Response{ringing(d), sip.NewResponseFromRequest(d.InviteRequest, sip.StatusTrying, "Trying", nil)} {
+			go w.Receive(res)
+			<-got
+		}
+		res, err := d.Do(context.TODO(), message())
+		require.NoError(t, err)
+		assert.Equal(t, sip.StatusAccepted, res.StatusCode)
+		tag, _ := (<-reqs).To().Params.Get("tag")
+		assert.Equal(t, "callee", tag)
 	})
 
 	t.Run("ThenCancel", func(t *testing.T) {
