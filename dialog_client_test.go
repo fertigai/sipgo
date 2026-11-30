@@ -601,3 +601,13 @@ func BenchmarkDialogDo(b *testing.B) {
 	})
 
 }
+
+func TestDialogClientWriteAckOutsideDialog(t *testing.T) {
+	client := testClientResponder(t, func(*sip.Request, *siptest.ClientTxResponder) {})
+	d, err := (&DialogUA{Client: client}).Invite(context.TODO(), sip.Uri{User: "test", Host: "localhost"}, nil)
+	require.NoError(t, err)
+
+	// No response yet, so there is no To tag and no dialog to ACK in.
+	err = d.WriteAck(context.TODO(), sip.NewRequest(sip.ACK, d.InviteRequest.Recipient))
+	require.ErrorIs(t, err, ErrDialogOutsideDialog)
+}
