@@ -97,10 +97,16 @@ func (d *Dialog) InitWithState(s sip.DialogState) {
 }
 
 func (d *Dialog) setState(s sip.DialogState) {
-	old := d.state.Swap(int32(s))
-	if old == int32(s) {
-		// Safety
-		return
+	for {
+		old := d.state.Load()
+		// Ended is final: a request handled after the BYE, such as a late
+		// ACK, must not bring the dialog back.
+		if old == int32(s) || old == int32(sip.DialogStateEnded) {
+			return
+		}
+		if d.state.CompareAndSwap(old, int32(s)) {
+			break
+		}
 	}
 
 	if s == sip.DialogStateEnded {

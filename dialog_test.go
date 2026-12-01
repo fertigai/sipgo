@@ -32,6 +32,21 @@ func TestDialogState(t *testing.T) {
 
 }
 
+// A request handled after the BYE that ended the dialog, such as a late ACK,
+// must leave it ended.
+func TestDialogStateEndedIsFinal(t *testing.T) {
+	inv, _, _ := createTestInvite(t, "sip:nowhere", "udp", "127.0.0.1")
+	d := Dialog{
+		InviteRequest: inv,
+	}
+	d.Init()
+
+	d.setState(sip.DialogStateEstablished)
+	d.setState(sip.DialogStateEnded)
+	d.setState(sip.DialogStateConfirmed)
+	assert.Equal(t, sip.DialogStateEnded, d.LoadState())
+}
+
 func BenchmarkDialogSettingState(b *testing.B) {
 	inv, _, _ := createTestInvite(b, "sip:nowhere", "udp", "127.0.0.1")
 	d := Dialog{
