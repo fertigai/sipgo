@@ -35,4 +35,17 @@ func TestUDPConnectionWriteMsgSizeGuard(t *testing.T) {
 	require.Greater(t, n, UDPMTUSize)
 
 	require.True(t, req.Clone().AllowOversizeUDP, "a clone keeps the opt-out")
+
+	res := NewResponse(200, "OK")
+	res.SetDestination(recv.LocalAddr().String())
+	res.SetBody([]byte(strings.Repeat("x", UDPMTUSize)))
+	require.ErrorIs(t, conn.WriteMsg(res), ErrUDPMTUCongestion)
+
+	res.AllowOversizeUDP = true
+	require.NoError(t, conn.WriteMsg(res))
+	n, _, err = recv.ReadFrom(buf)
+	require.NoError(t, err)
+	require.Greater(t, n, UDPMTUSize)
+
+	require.True(t, res.Clone().AllowOversizeUDP, "a clone keeps the opt-out")
 }
