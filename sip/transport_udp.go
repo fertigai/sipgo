@@ -321,6 +321,13 @@ func (c *UDPConnection) WriteTo(b []byte, addr net.Addr) (n int, err error) {
 	return n, err
 }
 
+// allowsOversizeUDP reports whether msg is a request that opted out of the UDP
+// size guard (Request.AllowOversizeUDP). Responses never do.
+func allowsOversizeUDP(msg Message) bool {
+	req, ok := msg.(*Request)
+	return ok && req.AllowOversizeUDP
+}
+
 func (c *UDPConnection) WriteMsg(msg Message) error {
 	buf := bufPool.Get().(*bytes.Buffer)
 	defer bufPool.Put(buf)
@@ -328,7 +335,7 @@ func (c *UDPConnection) WriteMsg(msg Message) error {
 	msg.StringWrite(buf)
 	data := buf.Bytes()
 
-	if len(data) > UDPMTUSize-200 {
+	if len(data) > UDPMTUSize-200 && !allowsOversizeUDP(msg) {
 		return ErrUDPMTUCongestion
 	}
 
