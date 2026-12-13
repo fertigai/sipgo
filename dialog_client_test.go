@@ -424,6 +424,28 @@ func TestDialogClientInviteCancel(t *testing.T) {
 		assert.Equal(t, sip.CANCEL, next().Method)
 	})
 
+	t.Run("KeepsDestination", func(t *testing.T) {
+		// RFC 3261 9.1: the CANCEL goes where the INVITE went, not where the Request-URI resolves.
+		client, invites, next := testCancelUAS(t, sip.StatusOK, sip.StatusRequestTerminated)
+		req := sip.NewRequest(sip.INVITE, sip.Uri{User: "test", Host: "example.invalid"})
+		req.SetDestination("192.0.2.10:5061")
+		d, err := (&DialogUA{Client: client}).WriteInvite(context.TODO(), req)
+		require.NoError(t, err)
+		w := <-invites
+		go w.Receive(sip.NewResponseFromRequest(d.InviteRequest, sip.StatusRinging, "Ringing", nil))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		err = d.WaitAnswer(ctx, AnswerOptions{OnResponse: func(res *sip.Response) error {
+			cancel()
+			return nil
+		}})
+		require.ErrorIs(t, err, context.Canceled)
+		cancelReq := next()
+		require.NotNil(t, cancelReq)
+		assert.Equal(t, sip.CANCEL, cancelReq.Method)
+		assert.Equal(t, "192.0.2.10:5061", cancelReq.Destination())
+	})
+
 	t.Run("CancelNeverAnswered", func(t *testing.T) {
 		// The INVITE's 487 ends the wait; the unanswered CANCEL must not hold it until Timer F.
 		client, invites, next := testCancelUAS(t, 0, sip.StatusRequestTerminated)
