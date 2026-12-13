@@ -321,11 +321,16 @@ func (c *UDPConnection) WriteTo(b []byte, addr net.Addr) (n int, err error) {
 	return n, err
 }
 
-// allowsOversizeUDP reports whether msg is a request that opted out of the UDP
-// size guard (Request.AllowOversizeUDP). Responses never do.
+// allowsOversizeUDP reports whether msg opted out of the UDP size guard
+// (Request.AllowOversizeUDP, Response.AllowOversizeUDP).
 func allowsOversizeUDP(msg Message) bool {
-	req, ok := msg.(*Request)
-	return ok && req.AllowOversizeUDP
+	switch m := msg.(type) {
+	case *Request:
+		return m.AllowOversizeUDP
+	case *Response:
+		return m.AllowOversizeUDP
+	}
+	return false
 }
 
 func (c *UDPConnection) WriteMsg(msg Message) error {
