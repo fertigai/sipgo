@@ -16,6 +16,12 @@ type Request struct {
 
 	// Laddr is Connection local Addr used to sent request
 	Laddr Addr
+	// AllowOversizeUDP lets this request go over UDP even when it is larger
+	// than the UDPMTUSize-200 guard (RFC 3261 §18.1.1), which otherwise fails
+	// the write with ErrUDPMTUCongestion. For a caller that has no
+	// congestion-controlled transport to the peer left to try: the datagram
+	// may be IP-fragmented on the way.
+	AllowOversizeUDP bool
 	// raddr is address set after resolving Via
 	raddr Addr
 }
@@ -348,6 +354,7 @@ func cloneRequest(req *Request) *Request {
 	newReq.SetDestination(req.Destination())
 	newReq.raddr = req.raddr
 	newReq.Laddr = req.Laddr
+	newReq.AllowOversizeUDP = req.AllowOversizeUDP
 
 	return newReq
 }
