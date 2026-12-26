@@ -201,6 +201,10 @@ func (t *TransportWS) readConnection(conn *WSConnection, laddr string, raddr str
 	// defer t.pool.Del(raddr)
 	defer func() {
 		if err := t.pool.CloseAndDelete(conn, raddr); err != nil {
+			if isPeerReset(err) {
+				t.log.Debug("connection was reset by peer before close", "error", err)
+				return
+			}
 			t.log.Warn("connection pool not clean cleanup", "error", err)
 		}
 	}()
@@ -214,7 +218,7 @@ func (t *TransportWS) readConnection(conn *WSConnection, laddr string, raddr str
 	for {
 		num, err := conn.Read(buf)
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
+			if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || isPeerReset(err) {
 				t.log.Debug("Read connection closed", "error", err)
 				return
 			}
