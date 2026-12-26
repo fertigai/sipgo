@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -159,11 +160,21 @@ func (t *TransportTCP) initConnection(conn net.Conn, raddr string, handler Messa
 	return c
 }
 
+// isPeerReset reports whether err means the peer reset the connection. Closing
+// a TLS connection after a reset fails with EPIPE, as close_notify has no reader.
+func isPeerReset(err error) bool {
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
+}
+
 // This should performe better to avoid any interface allocation
 func (t *TransportTCP) readConnection(conn *TCPConnection, laddr string, raddr string, handler MessageHandler) {
 	buf := make([]byte, TransportBufferReadSize)
 	defer func() {
 		if err := t.pool.CloseAndDelete(conn, raddr); err != nil {
+			if isPeerReset(err) {
+				t.log.Debug("connection was reset by peer before close", "error", err)
+				return
+			}
 			t.log.Warn("connection pool not clean cleanup", "error", err)
 		}
 	}()
@@ -179,7 +190,7 @@ func (t *TransportTCP) readConnection(conn *TCPConnection, laddr string, raddr s
 	for {
 		num, err := conn.Read(buf)
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
+			if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || isPeerReset(err) {
 				t.log.Debug("connection was closed", "error", err)
 				return
 			}
