@@ -189,6 +189,9 @@ func (s *DialogClientSession) buildReq(req *sip.Request) error {
 
 			// Now check top most route header with lazy header parsing
 			rh := req.Route()
+			if rh == nil {
+				return errors.New("invalid topmost Route header in dialog request")
+			}
 			if !rh.Address.UriParams.Has("lr") {
 				// this is strict routing
 				req.Recipient = rh.Address
