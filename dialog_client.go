@@ -124,7 +124,8 @@ func (s *DialogClientSession) buildReq(req *sip.Request) error {
 	inviteResponse := s.loadInviteResponse()
 	if inviteResponse != nil {
 		routes := inviteResponse.GetHeaders("record-route")
-		if len(routes) > 0 {
+		// A CANCEL keeps the Request-URI and Route of its INVITE, not the dialog's route set (RFC 3261 §9.1).
+		if len(routes) > 0 && !req.IsCancel() {
 			// Reverse the Record-Route order for the UAC (RFC 3261 §12.1.2).
 			for i := len(routes) - 1; i >= 0; i-- {
 				req.AppendHeader(sip.NewHeader("Route", routes[i].Value()))
@@ -137,7 +138,7 @@ func (s *DialogClientSession) buildReq(req *sip.Request) error {
 			if !route.Address.UriParams.Has("lr") {
 				req.Recipient = route.Address
 			}
-		} else if s.UA.RewriteContact {
+		} else if len(routes) == 0 && s.UA.RewriteContact {
 			req.SetDestination(inviteResponse.Source())
 		}
 	}

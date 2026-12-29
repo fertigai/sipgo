@@ -510,6 +510,50 @@ func TestDialogClientInviteCancel(t *testing.T) {
 		assert.Equal(t, "192.0.2.10:5061", cancelReq.Destination())
 	})
 
+	t.Run("KeepsRoute", func(t *testing.T) {
+		// RFC 3261 9.1: the CANCEL has the INVITE's Request-URI and Route, whatever Record-Route the 1xx carries.
+		cancelRequest := func(t *testing.T, recordRoute string, inviteRoute ...sip.Header) (invite, cancelReq *sip.Request) {
+			client, invites, next := testCancelUAS(t, sip.StatusOK, sip.StatusRequestTerminated)
+			d, err := (&DialogUA{Client: client, RewriteContact: true}).Invite(context.TODO(), sip.Uri{User: "test", Host: "example.invalid"}, nil, inviteRoute...)
+			require.NoError(t, err)
+			w := <-invites
+			ringing := sip.NewResponseFromRequest(d.InviteRequest, sip.StatusRinging, "Ringing", nil)
+			ringing.AppendHeader(sip.NewHeader("Record-Route", recordRoute))
+			ringing.SetSource("192.0.2.20:5060")
+			go w.Receive(ringing)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			err = d.WaitAnswer(ctx, AnswerOptions{OnResponse: func(res *sip.Response) error {
+				cancel()
+				return nil
+			}})
+			require.ErrorIs(t, err, context.Canceled)
+			cancelReq = next()
+			require.NotNil(t, cancelReq, "no CANCEL sent")
+			require.Equal(t, sip.CANCEL, cancelReq.Method)
+			return d.InviteRequest, cancelReq
+		}
+		for name, recordRoute := range map[string]string{
+			"Invalid": "<sip:a[b>",
+			"Strict":  "<sip:strict.example.invalid>",
+			"Loose":   "<sip:loose.example.invalid;lr>",
+		} {
+			t.Run(name, func(t *testing.T) {
+				invite, cancelReq := cancelRequest(t, recordRoute)
+				assert.Empty(t, cancelReq.GetHeaders("Route"))
+				assert.Equal(t, invite.Recipient, cancelReq.Recipient)
+				assert.Equal(t, invite.Destination(), cancelReq.Destination())
+
+				invite, cancelReq = cancelRequest(t, recordRoute, sip.NewHeader("Route", "<sip:proxy.example.invalid;lr>"))
+				routes := cancelReq.GetHeaders("Route")
+				require.Len(t, routes, 1)
+				assert.Equal(t, "<sip:proxy.example.invalid;lr>", routes[0].Value())
+				assert.Equal(t, invite.Recipient, cancelReq.Recipient)
+				assert.Equal(t, invite.Destination(), cancelReq.Destination())
+			})
+		}
+	})
+
 	t.Run("CancelNeverAnswered", func(t *testing.T) {
 		// The INVITE's 487 ends the wait; the unanswered CANCEL must not hold it until Timer F.
 		client, invites, next := testCancelUAS(t, 0, sip.StatusRequestTerminated)
