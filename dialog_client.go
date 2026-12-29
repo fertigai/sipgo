@@ -676,6 +676,7 @@ func newCancelRequest(inviteRequest *sip.Request) *sip.Request {
 	}
 	sip.CopyHeaders("Route", inviteRequest, cancelReq)
 	cancelReq.SetSource(inviteRequest.Source())
+	cancelReq.SetDestination(inviteRequest.Destination())
 	cancelReq.Laddr = inviteRequest.Laddr
 	return cancelReq
 }
