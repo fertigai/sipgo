@@ -3,7 +3,9 @@ package sip
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -448,4 +450,66 @@ func TestSRVServiceProtoFollowsRFC3263(t *testing.T) {
 		assert.Equal(t, c.service, service, c.network)
 		assert.Equal(t, c.proto, proto, c.network)
 	}
+}
+
+func TestResolveAddrSRVTargetFollowsIPPreference(t *testing.T) {
+	for _, c := range []struct {
+		prefer string
+		v4     bool
+	}{{"ip4", true}, {"ip6", false}} {
+		l := NewTransportLayer(dualStackSRVResolver(), NewParser(), nil, withTransportLayerDNSLookupIP(c.prefer))
+		addr := Addr{}
+		require.NoError(t, l.resolveAddrSRV(context.Background(), "udp", "srv.test", "sip", &addr))
+		assert.Equal(t, c.v4, addr.IP.To4() != nil, c.prefer)
+		assert.Equal(t, 5060, addr.Port)
+	}
+}
+
+// dualStackSRVResolver answers every SRV query with target dual.test:5060,
+// which has both an A and an AAAA record.
+func dualStackSRVResolver() *net.Resolver {
+	answer := func(q []byte) []byte {
+		end := 12 // header, then the question: name, type, class
+		for q[end] != 0 {
+			end += int(q[end]) + 1
+		}
+		end += 5
+		qtype := binary.BigEndian.Uint16(q[end-4:])
+		var rdata []byte
+		switch qtype {
+		case 1:
+			rdata = []byte{192, 0, 2, 1}
+		case 28:
+			rdata = net.ParseIP("2001:db8::1")
+		case 33:
+			rdata = []byte{0, 0, 0, 0, 0x13, 0xc4, 4, 'd', 'u', 'a', 'l', 4, 't', 'e', 's', 't', 0}
+		}
+		res := append([]byte{q[0], q[1], 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0}, q[12:end]...)
+		res = append(res, 0xc0, 12)
+		res = binary.BigEndian.AppendUint16(res, qtype)
+		res = append(res, 0, 1, 0, 0, 0, 60)
+		res = binary.BigEndian.AppendUint16(res, uint16(len(rdata)))
+		return append(res, rdata...)
+	}
+	return &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			for {
+				var n [2]byte
+				if _, err := io.ReadFull(server, n[:]); err != nil {
+					return
+				}
+				q := make([]byte, binary.BigEndian.Uint16(n[:]))
+				if _, err := io.ReadFull(server, q); err != nil {
+					return
+				}
+				res := answer(q)
+				if _, err := server.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(res))), res...)); err != nil {
+					return
+				}
+			}
+		}()
+		return client, nil
+	}}
 }
