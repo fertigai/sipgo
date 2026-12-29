@@ -19,6 +19,21 @@ type DialogClientSession struct {
 
 	// onClose triggers when user calls Close
 	onClose func()
+
+	// responseMu guards InviteResponse writes while WaitAnswer runs, so a request can be sent in an early dialog
+	responseMu sync.Mutex
+}
+
+func (s *DialogClientSession) setInviteResponse(r *sip.Response) {
+	s.responseMu.Lock()
+	s.InviteResponse = r
+	s.responseMu.Unlock()
+}
+
+func (s *DialogClientSession) loadInviteResponse() *sip.Response {
+	s.responseMu.Lock()
+	defer s.responseMu.Unlock()
+	return s.InviteResponse
 }
 
 func (s *DialogClientSession) ReadBye(req *sip.Request, tx sip.ServerTransaction) error {
@@ -70,6 +85,9 @@ func (s *DialogClientSession) Do(ctx context.Context, req *sip.Request) (*sip.Re
 // TransactionRequest is doing subsequent client DIALOG request based on RFC after initial session (INVITE) setup
 // https://www.rfc-editor.org/rfc/rfc3261#section-12.2.1
 // This ensures that you have proper request done within dialog. You should avoid setting any Dialog header (cseq, from, to, callid)
+//
+// It can be called before the 2xx, in the early dialog created by a provisional response with a To tag,
+// while WaitAnswer runs in another goroutine.
 func (s *DialogClientSession) TransactionRequest(ctx context.Context, req *sip.Request) (sip.ClientTransaction, error) {
 	if err := s.buildReq(req); err != nil {
 		return nil, err
@@ -98,8 +116,9 @@ func (s *DialogClientSession) requestValidate(c *Client, req *sip.Request) error
 }
 
 func (s *DialogClientSession) buildReq(req *sip.Request) error {
-	if s.InviteResponse != nil {
-		routes := s.InviteResponse.GetHeaders("record-route")
+	inviteResponse := s.loadInviteResponse()
+	if inviteResponse != nil {
+		routes := inviteResponse.GetHeaders("record-route")
 		if len(routes) > 0 {
 			// Reverse the Record-Route order for the UAC (RFC 3261 §12.1.2).
 			for i := len(routes) - 1; i >= 0; i-- {
@@ -114,7 +133,7 @@ func (s *DialogClientSession) buildReq(req *sip.Request) error {
 				req.Recipient = route.Address
 			}
 		} else if s.UA.RewriteContact {
-			req.SetDestination(s.InviteResponse.Source())
+			req.SetDestination(inviteResponse.Source())
 		}
 	}
 
@@ -125,8 +144,17 @@ func (s *DialogClientSession) buildReq(req *sip.Request) error {
 		mustHaveHeaders = append(mustHaveHeaders, sip.HeaderClone(invH))
 	}
 
-	if h, invH := req.To(), s.InviteResponse.To(); h == nil && invH != nil {
-		mustHaveHeaders = append(mustHaveHeaders, sip.HeaderClone(invH))
+	if req.To() == nil {
+		// https://datatracker.ietf.org/doc/html/rfc3261#section-12.1
+		// Only a response with a To tag creates a dialog, early or confirmed.
+		var to *sip.ToHeader
+		if inviteResponse != nil {
+			to = inviteResponse.To()
+		}
+		if to == nil || !to.Params.Has("tag") || !(inviteResponse.IsProvisional() || inviteResponse.IsSuccess()) {
+			return fmt.Errorf("%w: no early or confirmed dialog", ErrDialogOutsideDialog)
+		}
+		mustHaveHeaders = append(mustHaveHeaders, sip.HeaderClone(to))
 	}
 
 	if h, invH := req.CallID(), s.InviteRequest.CallID(); h == nil {
@@ -141,7 +169,7 @@ func (s *DialogClientSession) buildReq(req *sip.Request) error {
 	cseq := req.CSeq()
 	if cseq == nil {
 		cseq = &sip.CSeqHeader{
-			SeqNo:      s.InviteRequest.CSeq().SeqNo,
+			SeqNo:      s.lastInviteCSeqNo.Load(),
 			MethodName: req.Method,
 		}
 		mustHaveHeaders = append(mustHaveHeaders, cseq)
@@ -157,6 +185,9 @@ func (s *DialogClientSession) buildReq(req *sip.Request) error {
 	// ACK and CANCEL reuse the sequence number of the request they refer to.
 	if !req.IsAck() && !req.IsCancel() {
 		cseq.SeqNo = s.lastCSeqNo.Add(1)
+		if req.IsInvite() {
+			s.lastInviteCSeqNo.Store(cseq.SeqNo)
+		}
 	}
 	// Make sure transport matches original invite
 	req.SetTransport(s.InviteRequest.Transport())
@@ -208,6 +239,7 @@ func (d *DialogClientSession) Invite(ctx context.Context, options ...ClientReque
 
 	if err == nil {
 		d.lastCSeqNo.Store(inviteReq.CSeq().SeqNo)
+		d.lastInviteCSeqNo.Store(inviteReq.CSeq().SeqNo)
 	}
 
 	return err
@@ -248,7 +280,7 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 		}
 		select {
 		case r = <-tx.Responses():
-			s.InviteResponse = r
+			s.setInviteResponse(r)
 
 			// just pass
 		case <-ctx.Done():
@@ -341,7 +373,7 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 		return err
 	}
 	s.inviteTx = tx
-	s.InviteResponse = r
+	s.setInviteResponse(r)
 	s.ID = id
 	s.setState(sip.DialogStateEstablished)
 	return nil
@@ -374,7 +406,7 @@ func (s *DialogClientSession) inviteCancel(tx sip.ClientTransaction) error {
 
 		select {
 		case r := <-tx.Responses():
-			s.InviteResponse = r
+			s.setInviteResponse(r)
 			if r.IsProvisional() {
 				provisional = true
 				continue
@@ -398,8 +430,8 @@ func (s *DialogClientSession) Ack(ctx context.Context) error {
 	return s.WriteAck(ctx, ack)
 }
 
-// WriteAck sends the ACK for the session's initial INVITE. If ack has no CSeq,
-// it uses the sequence number of that INVITE.
+// WriteAck sends the ACK for a 2xx to an INVITE of this dialog. If ack has no CSeq,
+// it uses the sequence number of the last INVITE sent, a re-INVITE included.
 func (s *DialogClientSession) WriteAck(ctx context.Context, ack *sip.Request) error {
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-13.2.2.4
 	//
@@ -439,10 +471,11 @@ func (s *DialogClientSession) WriteAck(ctx context.Context, ack *sip.Request) er
 
 // Bye sends bye and terminates session. Use WriteBye if you want to customize bye request
 func (s *DialogClientSession) Bye(ctx context.Context) error {
-	if s.InviteResponse == nil {
+	inviteResponse := s.loadInviteResponse()
+	if inviteResponse == nil {
 		return fmt.Errorf("bye: can not send as no invite response present")
 	}
-	bye := newByeRequestUAC(s.InviteRequest, s.InviteResponse, nil)
+	bye := newByeRequestUAC(s.InviteRequest, inviteResponse, nil)
 	return s.WriteBye(ctx, bye)
 }
 
@@ -484,7 +517,8 @@ func (s *DialogClientSession) WriteBye(ctx context.Context, bye *sip.Request) er
 }
 
 func (s *DialogClientSession) isEarlyDialog() bool {
-	return s.InviteResponse != nil && s.InviteResponse.IsProvisional() && s.InviteResponse.StatusCode != 100
+	r := s.loadInviteResponse()
+	return r != nil && r.IsProvisional() && r.StatusCode != 100
 }
 
 // newAckRequestUAC creates ACK request for 2xx INVITE
