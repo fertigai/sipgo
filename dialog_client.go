@@ -19,6 +19,26 @@ type DialogClientSession struct {
 
 	// onClose triggers when user calls Close
 	onClose func()
+
+	// responseMu guards InviteResponse writes while WaitAnswer runs, so a request can be sent in an early dialog
+	responseMu sync.Mutex
+}
+
+func (s *DialogClientSession) setInviteResponse(r *sip.Response) {
+	s.responseMu.Lock()
+	defer s.responseMu.Unlock()
+	// Responses can reach the transaction out of order, and a 100 never creates a dialog (RFC 3261 12.1):
+	// a late 100 Trying must not close the early dialog a 180 opened. After a 401 the retry's 100 still counts, so CANCEL can go out.
+	if r.StatusCode == sip.StatusTrying && s.InviteResponse != nil && s.InviteResponse.IsProvisional() {
+		return
+	}
+	s.InviteResponse = r
+}
+
+func (s *DialogClientSession) loadInviteResponse() *sip.Response {
+	s.responseMu.Lock()
+	defer s.responseMu.Unlock()
+	return s.InviteResponse
 }
 
 func (s *DialogClientSession) ReadBye(req *sip.Request, tx sip.ServerTransaction) error {
@@ -70,6 +90,9 @@ func (s *DialogClientSession) Do(ctx context.Context, req *sip.Request) (*sip.Re
 // TransactionRequest is doing subsequent client DIALOG request based on RFC after initial session (INVITE) setup
 // https://www.rfc-editor.org/rfc/rfc3261#section-12.2.1
 // This ensures that you have proper request done within dialog. You should avoid setting any Dialog header (cseq, from, to, callid)
+//
+// It can be called before the 2xx, in the early dialog created by a provisional response with a To tag,
+// while WaitAnswer runs in another goroutine.
 func (s *DialogClientSession) TransactionRequest(ctx context.Context, req *sip.Request) (sip.ClientTransaction, error) {
 	if err := s.buildReq(req); err != nil {
 		return nil, err
@@ -98,9 +121,11 @@ func (s *DialogClientSession) requestValidate(c *Client, req *sip.Request) error
 }
 
 func (s *DialogClientSession) buildReq(req *sip.Request) error {
-	if s.InviteResponse != nil {
-		routes := s.InviteResponse.GetHeaders("record-route")
-		if len(routes) > 0 {
+	inviteResponse := s.loadInviteResponse()
+	if inviteResponse != nil {
+		routes := inviteResponse.GetHeaders("record-route")
+		// A CANCEL keeps the Request-URI and Route of its INVITE, not the dialog's route set (RFC 3261 §9.1).
+		if len(routes) > 0 && !req.IsCancel() {
 			// Reverse the Record-Route order for the UAC (RFC 3261 §12.1.2).
 			for i := len(routes) - 1; i >= 0; i-- {
 				req.AppendHeader(sip.NewHeader("Route", routes[i].Value()))
@@ -113,8 +138,8 @@ func (s *DialogClientSession) buildReq(req *sip.Request) error {
 			if !route.Address.UriParams.Has("lr") {
 				req.Recipient = route.Address
 			}
-		} else if s.UA.RewriteContact {
-			req.SetDestination(s.InviteResponse.Source())
+		} else if len(routes) == 0 && s.UA.RewriteContact {
+			req.SetDestination(inviteResponse.Source())
 		}
 	}
 
@@ -125,8 +150,17 @@ func (s *DialogClientSession) buildReq(req *sip.Request) error {
 		mustHaveHeaders = append(mustHaveHeaders, sip.HeaderClone(invH))
 	}
 
-	if h, invH := req.To(), s.InviteResponse.To(); h == nil && invH != nil {
-		mustHaveHeaders = append(mustHaveHeaders, sip.HeaderClone(invH))
+	if req.To() == nil {
+		// https://datatracker.ietf.org/doc/html/rfc3261#section-12.1
+		// Only a response with a To tag creates a dialog, early or confirmed.
+		var to *sip.ToHeader
+		if inviteResponse != nil {
+			to = inviteResponse.To()
+		}
+		if to == nil || !to.Params.Has("tag") || !(inviteResponse.IsProvisional() || inviteResponse.IsSuccess()) {
+			return fmt.Errorf("%w: no early or confirmed dialog", ErrDialogOutsideDialog)
+		}
+		mustHaveHeaders = append(mustHaveHeaders, sip.HeaderClone(to))
 	}
 
 	if h, invH := req.CallID(), s.InviteRequest.CallID(); h == nil {
@@ -141,7 +175,7 @@ func (s *DialogClientSession) buildReq(req *sip.Request) error {
 	cseq := req.CSeq()
 	if cseq == nil {
 		cseq = &sip.CSeqHeader{
-			SeqNo:      s.InviteRequest.CSeq().SeqNo,
+			SeqNo:      s.lastInviteCSeqNo.Load(),
 			MethodName: req.Method,
 		}
 		mustHaveHeaders = append(mustHaveHeaders, cseq)
@@ -157,6 +191,9 @@ func (s *DialogClientSession) buildReq(req *sip.Request) error {
 	// ACK and CANCEL reuse the sequence number of the request they refer to.
 	if !req.IsAck() && !req.IsCancel() {
 		cseq.SeqNo = s.lastCSeqNo.Add(1)
+		if req.IsInvite() {
+			s.lastInviteCSeqNo.Store(cseq.SeqNo)
+		}
 	}
 	// Make sure transport matches original invite
 	req.SetTransport(s.InviteRequest.Transport())
@@ -208,6 +245,7 @@ func (d *DialogClientSession) Invite(ctx context.Context, options ...ClientReque
 
 	if err == nil {
 		d.lastCSeqNo.Store(inviteReq.CSeq().SeqNo)
+		d.lastInviteCSeqNo.Store(inviteReq.CSeq().SeqNo)
 	}
 
 	return err
@@ -229,7 +267,9 @@ var (
 const maxAuthAttempts = 2
 
 // WaitAnswer waits for success response or returns ErrDialogResponse in case non 2xx
-// Canceling context while waiting 2xx will send Cancel request. It will block until 1xx provisional is not received
+// Canceling context while waiting 2xx will send Cancel request and wait for the final response.
+// If no provisional response was received yet, it returns at once and CANCEL is sent in the background
+// as soon as one arrives. A 2xx received after canceling is ACKed and then ended with BYE.
 // If Canceling succesfull context.Canceled error is returned
 // Returns errors:
 // - ErrDialogResponse in case non 2xx response
@@ -246,16 +286,30 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 		}
 		select {
 		case r = <-tx.Responses():
-			s.InviteResponse = r
+			s.setInviteResponse(r)
 
 			// just pass
 		case <-ctx.Done():
-			// Send cancel
+			if context.Cause(ctx) == WaitAnswerForceCancelErr {
+				// In case caller wants to force cancelation exit.
+				tx.Terminate()
+				return ctx.Err()
+			}
+			if s.InviteResponse != nil && s.InviteResponse.IsProvisional() {
+				return errors.Join(ctx.Err(), s.inviteCancel(tx))
+			}
+
 			// https://datatracker.ietf.org/doc/html/rfc3261#section-9.1
-			// Cancel can only be sent when provisional is received
-			// We will wait until transaction timeous out (TimerB)
-			defer tx.Terminate()
-			return s.inviteCancel(ctx, tx)
+			// CANCEL must wait for a provisional response, so do not block the caller on it.
+			// A detached session finishes the transaction without racing on this session's fields.
+			d := &DialogClientSession{Dialog: Dialog{InviteRequest: inviteRequest}, UA: s.UA, inviteTx: tx}
+			d.Init()
+			go func() {
+				if err := d.inviteCancel(tx); err != nil {
+					s.UA.Client.log.Warn("Background INVITE cancel failed", "error", err)
+				}
+			}()
+			return ctx.Err()
 		case <-tx.Done():
 			// tx.Err() can be empty
 			return errors.Join(fmt.Errorf("transaction terminated"), tx.Err())
@@ -325,64 +379,80 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 		return err
 	}
 	s.inviteTx = tx
-	s.InviteResponse = r
+	s.setInviteResponse(r)
 	s.ID = id
 	s.setState(sip.DialogStateEstablished)
 	return nil
 }
 
-func (s *DialogClientSession) inviteCancel(ctx context.Context, tx sip.ClientTransaction) error {
-	if err := context.Cause(ctx); err == WaitAnswerForceCancelErr {
-		// In case caller wants to force cancelation exit.
-		return ctx.Err()
-	}
+// inviteCancel sends CANCEL once a provisional response is received and waits for the final response.
+// No CANCEL is sent if a final response arrives first. A 2xx means the callee answered anyway,
+// so it is ACKed and the call is ended with BYE. The CANCEL transaction ends with the INVITE's
+// final response: a UAS that answers the INVITE 487 but never the CANCEL itself would otherwise
+// keep it retransmitting, and the caller waiting, until Timer F. A CANCEL still pending at the
+// INVITE's final response is dropped without error; if neither gets a final response within
+// 64*T1, a transaction timeout is returned.
+func (s *DialogClientSession) inviteCancel(tx sip.ClientTransaction) error {
+	defer tx.Terminate()
 
-	var r *sip.Response
-	if s.InviteResponse == nil {
-		select {
-		case r = <-tx.Responses():
-			s.InviteResponse = r
-			if !r.IsProvisional() {
-				// Maybe consider sending BYE
-				return fmt.Errorf("non provisional response received during CANCEL. resp=%s", r.String())
-			}
-		case <-tx.Done():
-			return errors.Join(fmt.Errorf("transaction terminated"), tx.Err())
-		}
-	}
-
-	cancelReq := newCancelRequest(s.InviteRequest)
-	res, err := s.Do(context.Background(), cancelReq) // Cancel should grab same connection underhood
-	if err != nil {
-		return err
-	}
-	if res.StatusCode != 200 {
-		return fmt.Errorf("cancel failed with non 200. code=%d", res.StatusCode)
-	}
-
-	// Wait for 487 or just timeout
-	// https://datatracker.ietf.org/doc/html/rfc3261#section-9.1
-	// UAC canceling a request cannot rely on receiving a 487 (Request
-	// Terminated) response for the original request, as an RFC 2543-
-	// compliant UAS will not generate such a response.  If there is no
-	// final response for the original request in 64*T1 seconds
-loop_487:
+	provisional := s.InviteResponse != nil && s.InviteResponse.IsProvisional()
+	var cancelErr error
+	var timeout <-chan time.Time
+	var cancelTx sip.ClientTransaction
+	// Nil until the CANCEL is sent and again once it has its final response, so the select skips them.
+	var cancelRes <-chan *sip.Response
+	var cancelDone <-chan struct{}
 	for {
+		if provisional && timeout == nil {
+			// https://datatracker.ietf.org/doc/html/rfc3261#section-9.1
+			// UAC canceling a request cannot rely on receiving a 487 (Request
+			// Terminated) response for the original request, as an RFC 2543-
+			// compliant UAS will not generate such a response.  If there is no
+			// final response for the original request in 64*T1 seconds
+			timeout = time.After(64 * sip.T1)
+
+			var err error
+			cancelTx, err = s.TransactionRequest(context.Background(), newCancelRequest(s.InviteRequest)) // Cancel should grab same connection underhood
+			if err != nil {
+				cancelErr = err
+			} else {
+				defer cancelTx.Terminate()
+				cancelRes, cancelDone = cancelTx.Responses(), cancelTx.Done()
+			}
+		}
+
 		select {
-		case r = <-tx.Responses():
+		case r := <-cancelRes:
 			if r.IsProvisional() {
 				continue
 			}
-			s.InviteResponse = r
-			break loop_487
+			if r.StatusCode != 200 {
+				cancelErr = fmt.Errorf("cancel failed with non 200. code=%d", r.StatusCode)
+			}
+			cancelRes, cancelDone = nil, nil
+		case <-cancelDone:
+			cancelErr = cancelTx.Err()
+			cancelRes, cancelDone = nil, nil
+		case r := <-tx.Responses():
+			s.setInviteResponse(r)
+			if r.IsProvisional() {
+				provisional = true
+				continue
+			}
+			if r.IsSuccess() {
+				// 2xx raced our CANCEL; ignore the CANCEL failure (likely 481) and end the call.
+				return errors.Join(s.Ack(context.Background()), s.Bye(context.Background()))
+			}
+			return cancelErr
 		case <-tx.Done():
-			return tx.Err()
-		case <-time.After(64 * sip.T1):
-			break loop_487
+			return errors.Join(cancelErr, tx.Err())
+		case <-timeout:
+			if cancelDone != nil {
+				return fmt.Errorf("cancel got no final response: %w", sip.ErrTransactionTimeout)
+			}
+			return cancelErr
 		}
 	}
-
-	return ctx.Err()
 }
 
 // Ack sends ack. Use WriteAck for more customizing
@@ -391,8 +461,8 @@ func (s *DialogClientSession) Ack(ctx context.Context) error {
 	return s.WriteAck(ctx, ack)
 }
 
-// WriteAck sends the ACK for the session's initial INVITE. If ack has no CSeq,
-// it uses the sequence number of that INVITE.
+// WriteAck sends the ACK for a 2xx to an INVITE of this dialog. If ack has no CSeq,
+// it uses the sequence number of the last INVITE sent, a re-INVITE included.
 func (s *DialogClientSession) WriteAck(ctx context.Context, ack *sip.Request) error {
 	// https://datatracker.ietf.org/doc/html/rfc3261#section-13.2.2.4
 	//
@@ -432,10 +502,11 @@ func (s *DialogClientSession) WriteAck(ctx context.Context, ack *sip.Request) er
 
 // Bye sends bye and terminates session. Use WriteBye if you want to customize bye request
 func (s *DialogClientSession) Bye(ctx context.Context) error {
-	if s.InviteResponse == nil {
+	inviteResponse := s.loadInviteResponse()
+	if inviteResponse == nil {
 		return fmt.Errorf("bye: can not send as no invite response present")
 	}
-	bye := newByeRequestUAC(s.InviteRequest, s.InviteResponse, nil)
+	bye := newByeRequestUAC(s.InviteRequest, inviteResponse, nil)
 	return s.WriteBye(ctx, bye)
 }
 
@@ -477,7 +548,8 @@ func (s *DialogClientSession) WriteBye(ctx context.Context, bye *sip.Request) er
 }
 
 func (s *DialogClientSession) isEarlyDialog() bool {
-	return s.InviteResponse != nil && s.InviteResponse.IsProvisional() && s.InviteResponse.StatusCode != 100
+	r := s.loadInviteResponse()
+	return r != nil && r.IsProvisional() && r.StatusCode != 100
 }
 
 // newAckRequestUAC creates ACK request for 2xx INVITE
@@ -605,6 +677,7 @@ func newCancelRequest(inviteRequest *sip.Request) *sip.Request {
 	}
 	sip.CopyHeaders("Route", inviteRequest, cancelReq)
 	cancelReq.SetSource(inviteRequest.Source())
+	cancelReq.SetDestination(inviteRequest.Destination())
 	cancelReq.Laddr = inviteRequest.Laddr
 	return cancelReq
 }

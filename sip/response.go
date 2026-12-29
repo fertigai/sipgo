@@ -17,6 +17,12 @@ type Response struct {
 	Reason     string // e.g. "200 OK"
 	StatusCode int    // e.g. 200
 
+	// AllowOversizeUDP lets this response go over UDP even when it is larger
+	// than the UDPMTUSize-200 guard, as Request.AllowOversizeUDP does for a
+	// request. A response cannot change transport, so without it an oversized
+	// response over UDP is not sent at all.
+	AllowOversizeUDP bool
+
 	// raddr is resolved address from request
 	raddr Addr
 }
@@ -306,6 +312,7 @@ func cloneResponse(res *Response) *Response {
 	newRes.SetTransport(res.Transport())
 	newRes.SetSource(res.Source())
 	newRes.SetDestination(res.Destination())
+	newRes.AllowOversizeUDP = res.AllowOversizeUDP
 
 	return newRes
 }
